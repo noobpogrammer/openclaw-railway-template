@@ -68,3 +68,30 @@ test('analysis sessions remain unable to call tools',async()=>{
   const r=await hooks.get('before_tool_call')({toolName:'procurement_record_quote'},{sessionKey:'agent:main:procurement-analysis:x'});
   assert.equal(r.block,true);
 });
+
+test('quote intake uses the actual WhatsApp reply target even when the model omits it', async () => {
+  const { hooks } = loadPlugin(gate);
+  const context = { channelId: 'whatsapp', sessionKey: 'supplier-session' };
+  const toolName = 'procurement_process_multi_item_message';
+  await hooks.get('message_received')({ metadata: { replyToId: 'older-question' } }, context);
+  const fromProvider = await hooks.get('before_tool_call')({ toolName, params: {} }, context);
+  assert.equal(fromProvider.params.reply_to_message_id, 'older-question');
+
+  await hooks.get('message_received')({}, context);
+  const plainReply = await hooks.get('before_tool_call')({
+    toolName, params: { reply_to_message_id: 'model-guessed-id' },
+  }, context);
+  assert.equal(plainReply.params.reply_to_message_id, undefined);
+});
+
+test('a quoted late clarification reaches review tools and cannot send a supplier message', async () => {
+  const expired = { id: 'draft', source_message_id: 'saved-original', raw_message: '105 for two' };
+  const { hooks } = loadPlugin({ ...gate, late_clarification_context: expired });
+  const context = { channel: 'whatsapp', senderId: '+971501234567', sessionKey: 'late-supplier' };
+  const turn = await hooks.get('before_prompt_build')({ currentUserMessage: 'Yes' }, context);
+  assert.deepEqual(Array.from(turn.toolsAllow), ['procurement_log_message', 'procurement_process_multi_item_message']);
+  const send = await hooks.get('message_sending')({ to: '+971501234567', content: 'Confirmed' }, {
+    channelId: 'whatsapp', sessionKey: 'agent:main:whatsapp:direct:+971501234567',
+  });
+  assert.equal(send.cancel, true);
+});
