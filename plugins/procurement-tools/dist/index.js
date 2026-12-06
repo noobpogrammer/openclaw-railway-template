@@ -146,9 +146,11 @@ function activationGuidance(gate) {
       automation_paused: gate.automation_paused,
       active_rfqs: gate.active_rfqs || [],
       active_negotiation: gate.active_negotiation_context || null,
-      pending_clarification: gate.pending_clarification_context || null
+      pending_clarification: gate.pending_clarification_context || null,
+      late_clarification: gate.late_clarification_context || null
     }),
     "Use this supplier's existing OpenClaw conversation to interpret the latest message. Do not fetch duplicate history routinely; request history only to recover missing context.",
+    "For late_clarification, log the complete inbound reply and call procurement_process_multi_item_message with the exact saved original draft source and the new reply ID as clarification_source_message_id. A BUYER_REVIEW result records the reply for the buyer. Do not continue the expired negotiation.",
     "Permission to interpret is not permission to buy or reply to unrelated content. Return NO_REPLY for unrelated/personal messages. Short replies can be meaningful; interpret them in context.",
     "For clarify_rfq supply the persisted inbound source_message_id and raw_message; put captured facts in assessment.extracted_facts. The backend saves a waiting draft and reuses its approval. ALREADY_PENDING/ALREADY_HANDLED means do not send another question or escalate merely for that result. Inspect pending_rfq_clarifications in supplier context, associate a clear subsequent answer, and resolve its draft with answer_source_message_id and raw_answer before continuing from preserved facts. Resolve only explicitly identified drafts; never apply one answer indiscriminately to several requests.",
     "An accepted deal can be acknowledged after deadline using acknowledge with the exact current accepted quote_id and proposal={}; this does not permit new negotiation. A question_claimed_at timestamp means a send was attempted, not proof of delivery; check delivery records before any manual retry.",
@@ -162,8 +164,8 @@ function activationGuidance(gate) {
     "Keep accepted deals separate from unfinished negotiations. An old matching accepted price does not identify a new message. For acknowledge/acknowledgement/ask/clarify/request_info/request_price use proposal={} and a supported RFQ. Never put custom message text inside proposal. Correct retryable tool-format errors without human review.",
     "Choose RFQs from the current facts, using product details and native reply references. Use procurement_resolve_rfq_context for missing invitation evidence or ambiguity; validate a proposed single-item mapping before saving. Never guess between indistinguishable requests.",
     "Handle EACH product separately: bind its exact RFQ to its own price, availability, conditions and action. Never apply one item's unavailability to another item. A single message may need different actions.",
-    "For two or more RFQs, including mixed prices and unavailability, log the full inbound message then use procurement_process_multi_item_message with its persisted source ID and native reply ID. MULTI_RFQ_RECORDED means already saved; do not save again. Mixed availability and prices are recorded atomically by the same tool; preserve all lines, including shortages. Read the resulting saved offers and buyer reviews before replying.",
-    "If mapping is unclear, save known facts in procurement_save_pending_commercial_draft and ask one focused question. For a clarification mapping multiple products, reprocess the unchanged ORIGINAL message and source ID with clarification_source_message_id set to the saved answer ID. This links original prices to the verified answer and completes the whole draft; do not pass an empty single RFQ selection or ask for captured facts again. Missing delivery does not prevent recording a known quotation; it may prevent acceptance.",
+    "For two or more RFQs, including mixed prices and unavailability, log the full inbound message then use procurement_process_multi_item_message with its persisted source ID and native reply ID. MULTI_RFQ_RECORDED means already saved; do not save again. CLARIFICATION_REQUIRED can include recording.quotes for verified lines already saved. Continue those offers independently and ask only about unresolved lines. Preserve availability and shortages. Read the resulting saved offers and buyer reviews before replying. Review each acknowledgement, saved purchase confirmation and remaining clarification separately, then concatenate the exact approved messages with newlines and send once. For a revision flagged for the buyer, preserve the existing accepted agreement.",
+    "If mapping is unclear, save known facts in procurement_save_pending_commercial_draft and ask one focused question. For a clarification mapping multiple products, reprocess the unchanged ORIGINAL message and source ID with clarification_source_message_id set to the saved answer ID. This links original prices to the verified answer and records only the clarified lines; do not pass an empty single RFQ selection or ask for captured facts again. Missing delivery does not prevent recording a known quotation; it may prevent acceptance.",
     "If an accepted offer is revised, record the new quote and call procurement_mark_quote_revision. Preserve the old quote as history, not a current valid deal.",
     "Quantity shortfalls automatically create a buyer decision in Recorded Quotes. Do not silently accept partial supply or file it as an RFQ mapping failure. Missing delivery does not prevent saving; ask only genuinely missing terms when needed. Recording a quote is not the end of handling. Evaluate its saved terms against current RFQ authority and continue negotiation when appropriate. An initial price above budget alone is not a reason to stop for human review; final unacceptable offers, unresolved conditions or missing authority may be. Never reveal the buyer ceiling as an internal limit.",
     "Price authority: use explicit target/maximum first. Only when both are absent, last_quote is the target and last_quote + AED 5 per unit is the authorized ceiling; never add a tolerance above an explicit maximum. Use the backend price_policy, not invented limits.",
@@ -242,7 +244,7 @@ const plugin = defineToolPlugin({
     tool({
       name: "procurement_process_multi_item_message",
       label: "Safely Process Full Multi-Item Supplier Message",
-      description: "Preferred tool when supplier provides prices for multiple RFQs. Validates the ENTIRE message, atomically records all mapped RFQs, or durably saves uncertain facts and returns one targeted clarification. Requires the previously logged inbound message UUID.",
+      description: "Preferred tool when supplier provides prices for multiple RFQs. Records verified lines immediately and keeps unclear lines for one focused follow-up. Requires the previously logged inbound message UUID.",
       parameters: Type.Object({
         supplier_id: Id,
         message: Type.String({ minLength: 1 }),
@@ -603,11 +605,13 @@ plugin.register = (api) => {
     if (isAnalysisSession(context)) return { block: true, blockReason: "Analysis sessions cannot execute tools" };
     if (!String(event?.toolName || "").startsWith("procurement_")) return;
     const params = event?.params;
-    if (!params || typeof params !== "object" || !Object.prototype.hasOwnProperty.call(params, "reply_to_message_id")) return;
+    if (!params || typeof params !== "object") return;
+    const quoteIntake = ["procurement_process_multi_item_message", "procurement_parse_multi_item_quotes"].includes(event.toolName);
+    if (!quoteIntake && !Object.prototype.hasOwnProperty.call(params, "reply_to_message_id")) return;
     const replyId = lookupQuotedReply(context?.sessionKey);
-    if (!replyId) return;
-    // Never trust an LLM-supplied reply identifier over provider metadata.
-    return { params: { ...params, reply_to_message_id: replyId } };
+    if (!replyId && !quoteIntake) return;
+    // Only provider metadata can identify a native reply for quote intake.
+    return { params: { ...params, reply_to_message_id: replyId || undefined } };
   });
 
   api.on("before_prompt_build", async (event, context) => {
@@ -634,7 +638,8 @@ plugin.register = (api) => {
       const gate = await post("/openclaw/activation-gate", {
         client_id: clientId,
         phone_number: phone,
-        message: String(event?.currentUserMessage || event?.prompt || "")
+        message: String(event?.currentUserMessage || event?.prompt || ""),
+        reply_to_message_id: receivedReplyId || undefined
       });
 
       const procurementTools = [
@@ -669,6 +674,13 @@ plugin.register = (api) => {
             `Reason: ${gate?.engagement_reason || "unverified"}`
           ].join("\n"),
           toolsAllow: []
+        };
+      }
+      if (gate?.late_clarification_context) {
+        blockedInboundByPhone.set(phone, { reason: "late_clarification_for_buyer" });
+        return {
+          appendContext: activationGuidance(gate),
+          toolsAllow: ["procurement_log_message", "procurement_process_multi_item_message"]
         };
       }
       blockedInboundByPhone.delete(phone);

@@ -40,3 +40,19 @@ test("multi-item prompt preserves saved numbering and unavailable lines", () => 
   assert.match(job.prompt, /Conflicting orderings require null mapping/);
   assert.match(job.prompt, /item_position/);
 });
+
+test("quote analysis uses history to interpret the current reply", () => {
+  const job = buildAnalysisJob({
+    operation: "multi_rfq_quote_parser",
+    data: {
+      message: "I can supply all ten at 25.50, same delivery.",
+      conversation_history: [
+        { direction: "inbound", body: "Delivery after four days" },
+      ],
+    },
+    schema: {},
+  });
+  assert.match(job.prompt, /Read conversation_history in order/);
+  assert.match(job.prompt, /Do not extract old offers as new items/);
+  assert.match(job.prompt, /Delivery after four days/);
+});
