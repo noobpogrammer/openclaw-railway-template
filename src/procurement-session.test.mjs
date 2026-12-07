@@ -34,6 +34,25 @@ test('engaged turn receives current facts and the mapping validator', async()=>{
   assert.ok(manifest.contracts.tools.includes('procurement_validate_rfq_mapping'));
 });
 
+test('supplier prompt uses the independent RFQ approval switches', async () => {
+  const rfq = {
+    ...gate.active_rfqs[0],
+    require_quantity_deviation_approval: false,
+    require_delivery_deviation_approval: true,
+  };
+  const { hooks } = loadPlugin({ ...gate, active_rfqs: [rfq] });
+  const turn = await hooks.get('before_prompt_build')(
+    { currentUserMessage: 'I have 90 and can deliver in three days.' },
+    { channel: 'whatsapp', senderId: '+971501234567', sessionKey: 's' },
+  );
+
+  assert.ok(turn.appendContext.includes(JSON.stringify([rfq])));
+  assert.match(turn.appendContext, /needs buyer approval only when its own switch is ON/);
+  assert.match(turn.appendContext, /outside the safe range always needs buyer approval/);
+  assert.match(turn.appendContext, /Use the backend review result before telling the supplier approval is required/);
+  assert.doesNotMatch(turn.appendContext, /Quantity shortfalls automatically create a buyer decision/);
+});
+
 test('database history remains opt-in for recovery',async()=>{
   const {tools,requests}=loadPlugin(gate);
   const tool=tools.find(t=>t.name==='procurement_get_supplier_context');
